@@ -1,0 +1,238 @@
+// ==UserScript==
+// @name         Regen Audio: Heading Only
+// @description  For every vocabulary note with an audio mismatch on screen, trims to the h2 heading, regenerates TTS, then restores the full definition.
+// @author       Author
+// @match        https://classroom.amplify.com/*
+// @grant        none
+// ==/UserScript==
+// BOTLOG: true
+// DRAFT: true
+// SCRIPT-ID: regen-audio-heading-only
+
+(function () {
+  'use strict';
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  function doClick(el) {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, button: 0, clientX: rect.left + 2, clientY: rect.top + 2 };
+    el.dispatchEvent(new MouseEvent('mousedown', opts));
+    el.dispatchEvent(new MouseEvent('mouseup', opts));
+    el.dispatchEvent(new MouseEvent('click', opts));
+    return true;
+  }
+
+  function isPMView(v) {
+    try { return v != null && typeof v.dispatch === 'function' && v.state != null && v.state.doc != null; }
+    catch { return false; }
+  }
+
+  function tryExtractFromFiber(f) {
+    if (!f) return null;
+    try {
+      if (isPMView(f.stateNode)) return f.stateNode;
+      if (f.stateNode && typeof f.stateNode === 'object') {
+        for (const k of ['view', 'editorView', '_view', '_editorView', 'pmView']) {
+          if (isPMView(f.stateNode[k])) return f.stateNode[k];
+        }
+      }
+      if (f.ref && isPMView(f.ref.current)) return f.ref.current;
+      if (f.memoizedProps) {
+        for (const v of Object.values(f.memoizedProps)) if (isPMView(v)) return v;
+      }
+      let ms = f.memoizedState;
+      for (let i = 0; ms && i < 40; ms = ms.next, i++) {
+        if (isPMView(ms.memoizedState)) return ms.memoizedState;
+        if (ms.memoizedState && typeof ms.memoizedState === 'object') {
+          if (isPMView(ms.memoizedState.current)) return ms.memoizedState.current;
+          for (const k of ['view', 'editorView']) {
+            try { if (isPMView(ms.memoizedState[k])) return ms.memoizedState[k]; } catch {}
+          }
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  function findPMView(el) {
+    if (!el) return null;
+    for (const key of Object.keys(el)) {
+      try { if (isPMView(el[key])) return el[key]; } catch {}
+    }
+    try {
+      let desc = el.pmViewDesc;
+      for (let i = 0; desc && i < 20; i++, desc = desc.parent) {
+        if (isPMView(desc.view)) return desc.view;
+      }
+    } catch {}
+    const fiberKey = Object.keys(el).find(k =>
+      k.startsWith('__reactFiber') || k.startsWith('__reactInternalInstance$')
+    );
+    if (!fiberKey) return null;
+    const seen = new WeakSet();
+    const root = el[fiberKey];
+    const stack = [root];
+    for (let i = 0; stack.length && i < 500; i++) {
+      const f = stack.pop();
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      const r = tryExtractFromFiber(f);
+      if (r) return r;
+      if (f.child) stack.push(f.child);
+      if (f.sibling) stack.push(f.sibling);
+    }
+    let up = root.return;
+    for (let i = 0; up && i < 500; i++, up = up.return) {
+      if (seen.has(up)) continue;
+      seen.add(up);
+      const r = tryExtractFromFiber(up);
+      if (r) return r;
+    }
+    return null;
+  }
+
+  function findPMViewFromAnchors(componentEl, pmDiv) {
+    const anchors = [
+      pmDiv,
+      componentEl.querySelector('.dcg-prosemirror-editor'),
+      componentEl.querySelector('.prosemirror-container'),
+      componentEl.querySelector('.note-content'),
+      componentEl,
+    ].filter(Boolean);
+    for (const anchor of anchors) {
+      const v = findPMView(anchor);
+      if (v) return v;
+    }
+    return null;
+  }
+
+  (async function main() {
+    // Only target notes with the orange mismatch indicator — skips plain
+    // "Generate Audio" buttons on MC choices, clean notes, etc.
+    const triggers = Array.from(
+      document.querySelectorAll('.generate-tts-button-container.clickable')
+    ).filter(t => t.querySelector('.tts-button-error'));
+
+    if (triggers.length === 0) {
+      console.error('No audio mismatches found. Make sure notes with the orange mismatch icon are visible.');
+      return;
+    }
+
+    console.log(`Found ${triggers.length} mismatch note(s). Preparing...`);
+
+    // ── Phase 1: Find PM views & trim ────────────────────────────────────────
+    //
+    // Fast path: all visible components are already mounted, so React fiber
+    // state is usually accessible without focusing. Try that first — zero wait.
+    // Slow path: focus + 100ms only for the notes that need it.
+    // PM transactions are synchronous and independent — no inter-note waits.
+
+    const fastPass = [];
+    const needsFocus = [];
+
+    for (let i = 0; i < triggers.length; i++) {
+      const regenTrigger = triggers[i];
+      const componentEl = regenTrigger.closest('.component-container');
+      if (!componentEl) { console.warn(`Note ${i + 1}: no component wrapper — skipping`); continue; }
+
+      const pmDiv = componentEl.querySelector('.ProseMirror');
+      if (!pmDiv) { console.warn(`Note ${i + 1}: no ProseMirror — skipping`); continue; }
+
+      const h2 = pmDiv.querySelector('h2');
+      if (!h2) { console.warn(`Note ${i + 1}: no h2 heading — skipping`); continue; }
+
+      const pmView = findPMViewFromAnchors(componentEl, pmDiv);
+      const item = { index: i, regenTrigger, pmDiv, componentEl, h2 };
+
+      if (pmView) {
+        fastPass.push({ ...item, pmView });
+      } else {
+        needsFocus.push(item);
+      }
+    }
+
+    // Slow pass — only for notes whose PM view wasn't accessible without focus
+    if (needsFocus.length > 0) {
+      console.log(`${needsFocus.length} note(s) need focus activation...`);
+      for (const item of needsFocus) {
+        item.pmDiv.focus();
+        await sleep(100);
+        const pmView = findPMViewFromAnchors(item.componentEl, item.pmDiv);
+        if (pmView) {
+          fastPass.push({ ...item, pmView });
+        } else {
+          console.error(`Note ${item.index + 1} "${item.h2.textContent.trim()}": PM view inaccessible — skipping.`);
+        }
+      }
+    }
+
+    // Restore DOM order (fast/slow pass may have interleaved)
+    fastPass.sort((a, b) => a.index - b.index);
+
+    // Trim all — synchronous PM transactions, no waiting between them
+    const prepared = [];
+    for (const { index, regenTrigger, pmView, pmDiv, componentEl, h2 } of fastPass) {
+      const headingText = h2.textContent.trim();
+      try {
+        const { state } = pmView;
+        const h2Size = state.doc.child(0).nodeSize;
+        const docEnd = state.doc.content.size;
+
+        if (h2Size >= docEnd) {
+          // Already heading-only — just needs a click, no trim/restore
+          prepared.push({ regenTrigger, pmView, savedSlice: null, componentEl, headingText });
+          continue;
+        }
+
+        const savedSlice = state.doc.slice(h2Size, docEnd);
+        pmView.dispatch(state.tr.delete(h2Size, docEnd));
+        prepared.push({ regenTrigger, pmView, savedSlice, componentEl, headingText });
+      } catch (e) {
+        console.error(`Note ${index + 1} "${headingText}": trim failed — ${e.message}`);
+      }
+    }
+
+    if (prepared.length === 0) {
+      console.error('No notes could be prepared.');
+      return;
+    }
+
+    // ── Phase 2: Click all regen buttons ─────────────────────────────────────
+    // One settle after all trims, then fire all clicks.
+    // Audio generation is committed server-side at click time.
+    await sleep(50);
+
+    for (const { componentEl, savedSlice, headingText } of prepared) {
+      const btn = componentEl.querySelector('.generate-tts-button-container.clickable');
+      if (btn) {
+        doClick(btn);
+      } else if (savedSlice) {
+        console.warn(`"${headingText}": regen button not found after trim — will still restore.`);
+      }
+    }
+
+    // ── Phase 3: Restore all immediately ─────────────────────────────────────
+    // Content can go back right away — audio is already being generated.
+    await sleep(50);
+
+    let ok = 0, errors = 0;
+    for (const { pmView, savedSlice, headingText } of prepared) {
+      if (!savedSlice) { ok++; continue; } // Was already heading-only
+      try {
+        const { state } = pmView;
+        pmView.dispatch(state.tr.replace(state.doc.content.size, state.doc.content.size, savedSlice));
+        ok++;
+        console.log(`%c✓%c "${headingText}"`, 'color:#6c6;font-weight:bold', '');
+      } catch (e) {
+        errors++;
+        console.error(`"${headingText}": restore failed — ${e.message}. Press Ctrl+Z.`);
+      }
+    }
+
+    const parts = [`${ok} succeeded`];
+    if (errors) parts.push(`${errors} errored`);
+    console.log(`Done. ${parts.join(', ')}.`);
+  })().catch(e => console.error('regen-audio-heading-only error:', e));
+})();
